@@ -23,10 +23,11 @@ npm run server    # API on http://localhost:4000
 npm run web       # web app on http://localhost:5173
 ```
 
-Run the tests:
+Run the tests and build the web app:
 
 ```bash
 npm test
+npm run build
 ```
 
 ## Using the app
@@ -69,9 +70,17 @@ test/                 tests (node:test)
 
 Add a new numbered file to `server/migrations/`. The runner records each applied file in `schema_migrations` and never runs it again, so a migration that has already run in production must not be edited.
 
+To apply pending migrations to an existing database:
+
+```bash
+npm run migrate
+```
+
+Migrations `004_indexes.sql`, `005_backfill_notes_content.sql`, and `006_unique_submission_id.sql` must be applied **before** deploying the updated API code.
+
 ## Production
 
-- The API runs on AWS Lambda in the Mumbai region (ap-south-1), so the server clock is in IST.
+- The API runs on AWS Lambda in the Mumbai region (ap-south-1). AWS Lambda defaults `TZ` to `:UTC` regardless of region, so date calculations explicitly use the `+05:30` IST offset.
 - Lambda runs several copies of the API at the same time and routes each request to any of them. Copies that sit idle are frozen and later shut down.
 - The database is a hosted SQLite service. Every query is a network round trip of about 10 ms.
 - A scheduler calls `POST /api/internal/digest` every day at 9:00 AM IST.
