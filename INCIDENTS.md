@@ -135,3 +135,82 @@ I added an optional `db` parameter to `startTestServer` in `test/helpers.js` so 
 - `GET /api/stats` has no authentication and returns a global count across all teams; I left auth unchanged here because it is outside Bug 2's scope.
 - Like `runDigest`, the range query compares `created_at` strings lexicographically, assuming fixed-width UTC ISO-8601 strings with milliseconds.
 - SQLite's `DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))` ignores the injected `clock`, so boundary tests insert explicit `created_at` timestamps.
+
+## Bug 3: Leads list takes several seconds to load
+
+### Reported symptom
+Loading the leads list takes several seconds once a few hundred leads exist in the database.
+
+### How I investigated
+I inspected `GET /api/leads` in `server/app.js`, the frontend list component `web/src/LeadList.jsx`, and the indexes defined in `server/migrations/001`–`003` (plus `sqlite_master` on `data/lead-desk.db`, opened read-only).
+
+I wrapped `db.prepare` to count actual SQLite statement executions (`get`, `all`, and `run`, not just `prepare` calls) for 5 leads and 50 leads, and ran `EXPLAIN QUERY PLAN` on the read-only seeded database before making any changes.
+
+### Evidence (before the fix)
+- `server/app.js:60-73` (lines `66-79` in `5f0bd3d`):
+  After running `SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC`, the handler looped over every returned lead and executed:
+  - `SELECT name FROM users WHERE id = ?` (whenever `lead.owner_id` was non-null)
+  - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` (once for every lead)
+- `web/src/LeadList.jsx:8-10`:
+  Calls `api('/leads')` once inside `useEffect(..., [])`, so the frontend is not causing repeated requests.
+- Statement execution counts (including the `requireUser` lookup):
+  - `5` leads: `10` statements
+  - `50` leads: `85` statements
+  - `data/lead-desk.db` (`400` leads, `267` with non-null `owner_id`): `669` statements for an admin. At ~10 ms per hosted SQLite round trip (`README.md:76`), that is roughly `6.7 s` per page load.
+- `sqlite_master` indexes in `data/lead-desk.db` before the fix: only the auto-indexes on `schema_migrations(name)` and `users(email)` existed. Neither `notes(lead_id)` nor `leads(created_at)` had an index.
+- `EXPLAIN QUERY PLAN` (read-only on `data/lead-desk.db`, before the fix):
+  - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` -> `SCAN notes`
+  - `SELECT COUNT(*) FROM leads WHERE created_at >= ? AND created_at <= ?` -> `SCAN leads`
+  - `SELECT * FROM leads WHERE 1 = 1 ORDER BY created_at DESC` -> `SCAN leads` and `USE TEMP B-TREE FOR ORDER BY`
+
+### Root cause
+`GET /api/leads` had an N+1 query pattern: instead of fetching owner names and note counts in the same query as the leads, it made up to two extra database round trips per row. Over a hosted SQLite connection (~10 ms per query), hundreds of round trips add up to several seconds. In addition, `notes(lead_id)` had no index, so each per-lead count scanned the entire `notes` table, and `leads(created_at)` had no index for ordering, `GET /api/stats`, or `runDigest`.
+
+### Fix
+1. Updated `GET /api/leads` in `server/app.js` to run one SQL query using `LEFT JOIN users` and a correlated note-count subquery, keeping the table name `leads` untouched so `leadScope` continues to work:
+   ```sql
+   SELECT
+     leads.*,
+     users.name AS owner_name,
+     (SELECT COUNT(*) FROM notes WHERE notes.lead_id = leads.id) AS notes_count
+   FROM leads
+   LEFT JOIN users ON users.id = leads.owner_id
+   WHERE ${scope.where}
+   ORDER BY leads.created_at DESC
+   ```
+   I did not add pagination because it would change response behaviour and is unnecessary for a few hundred rows.
+2. Added `server/migrations/004_indexes.sql` (without modifying `001`–`003`):
+   ```sql
+   CREATE INDEX IF NOT EXISTS idx_notes_lead_id ON notes (lead_id);
+   CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads (created_at);
+   ```
+
+### Regression test
+Added `test/leads-list.test.js` reusing `startTestServer` and `addUser` from `test/helpers.js` with in-memory databases (no timing assertions):
+1. Wraps `db.prepare` to count `get`, `all`, and `run` executions and asserts `GET /api/leads` executes the same constant count (`2`: 1 for `requireUser`, 1 for the leads query) for `0`, `5`, and `50` leads.
+2. Checks exact `owner_name`, `notes_count`, `created_at DESC` ordering, and member scoping across edge cases: unassigned with no notes (`owner_name: null`, `notes_count: 0`), owned with 3 notes (`notes_count: 3`), another member's lead on the same team, and another team's lead.
+3. Checks `sqlite_master` to confirm `idx_notes_lead_id` (on `notes`) and `idx_leads_created_at` (on `leads`) were created by the migration.
+
+### Observed test results
+- **Before the fix** (`node --test test/leads-list.test.js`): 1 passed, 2 failed:
+  - Constant statement count test failed (`10 !== 2`, because `five` ran 10 statements instead of 2).
+  - Response shape/order/scoping test passed (confirming it matched existing behaviour).
+  - Index test failed: actual `[]`, expected `idx_leads_created_at` and `idx_notes_lead_id`.
+- **After the fix:**
+  - `node --test test/leads-list.test.js`: 3 passed, 0 failed (`duration_ms 1069.2252`).
+  - `npm test`: 13 passed, 0 failed (`duration_ms 7185.5696`).
+  - `EXPLAIN QUERY PLAN` on a fresh `:memory:` DB with `001`–`004` applied:
+    - `GET /api/leads` (admin):
+      - `SCAN leads USING INDEX idx_leads_created_at`
+      - `SEARCH users USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`
+      - `CORRELATED SCALAR SUBQUERY 1` -> `SEARCH notes USING COVERING INDEX idx_notes_lead_id (lead_id=?)`
+    - `GET /api/stats` / `runDigest` range filter:
+      - `SEARCH leads USING COVERING INDEX idx_leads_created_at (created_at>? AND created_at<?)`
+    - `notes` lookup by `lead_id`:
+      - `SEARCH notes USING COVERING INDEX idx_notes_lead_id (lead_id=?)`
+
+### Edge cases and limitations
+- Leads with no owner return `owner_name: null`; leads with no notes return `notes_count: 0`; empty lists return `[]` and still run 2 statements.
+- Because the app still has no pagination, returning very large tables (tens of thousands of rows) would eventually need pagination, though one query is plenty for a few hundred rows.
+- `server/migrations/004_indexes.sql` must be applied in production before deploying the updated code (the `GET /api/leads` query works without it, but without `idx_notes_lead_id` and `idx_leads_created_at` SQLite falls back to scans and a temp B-tree).
+- Manager scoping is still incorrect (`1 = 1` in `server/lib/access.js`); that is tracked separately as Bug 4.
