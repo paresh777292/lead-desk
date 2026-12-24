@@ -286,3 +286,59 @@ Added `test/access.test.js` reusing `startTestServer` and `addUser` from `test/h
   1. `currentUser` (`server/app.js:12-16`) trusts the client-supplied `x-user-id` header directly with no real authentication, so any caller can impersonate any user (including an admin).
   2. `GET /api/users` (`server/app.js:27-29`) and `GET /api/stats` (`server/app.js:52-58`) have no authentication and are publicly accessible.
   3. `POST /api/internal/digest` (now `server/app.js:112-114`) has no authentication and returns lead names and emails across all teams, bypassing team scoping. `web/src/Dashboard.jsx:19` calls it directly from the browser.
+
+## Bug 5: Notes are empty after the migration
+
+### Reported symptom
+After running the latest database migration (`003_notes_content.sql`), existing notes on every lead show up empty.
+
+### How I investigated
+I read `server/migrations/002_notes.sql`, `server/migrations/003_notes_content.sql`, the migration runner `migrate` in `server/db.js`, the note read/write queries in `server/app.js`, and `server/seed.js`. I also opened `data/lead-desk.db` read-only and counted non-null `body` vs `content` rows plus sampled the first three rows.
+
+### Evidence (before the fix)
+- `server/migrations/002_notes.sql:5`: `body TEXT NOT NULL`.
+- `server/migrations/003_notes_content.sql:3-4`:
+  ```sql
+  ALTER TABLE notes ADD COLUMN content TEXT;
+  UPDATE notes SET content = body WHERE content IS NOT NULL;
+  ```
+- `server/app.js:89-93`: `GET /api/leads/:id` selects `notes.content AS text`.
+- `server/app.js:108-110`: `POST /api/leads/:id/notes` writes both `body` and `content` for newly created notes.
+- `server/seed.js:36` and `53`: runs `migrate(db)` first (line `4`), then runs `INSERT INTO notes (lead_id, author_id, body, created_at) VALUES (?, ?, ?, ?)`, omitting `content`.
+- Read-only inspection of `data/lead-desk.db`:
+  - `total: 399`, `non_null_body: 399`, `non_null_content: 0`
+  - Sample rows (`id: 1`, `2`, `3`): `body` contains `'Follow-up 1: called, waiting on a reply.'` / `'Follow-up 2: called, waiting on a reply.'`, while `content` is `null`.
+
+### Root cause
+`003_notes_content.sql` added a nullable `content` column (which SQLite initializes to `NULL` for every existing row) and then ran `UPDATE notes SET content = body WHERE content IS NOT NULL;`. That condition matched zero rows, so no existing note text was copied into `content`, even though all text remained intact in `body`. Because `GET /api/leads/:id` reads `notes.content`, every old note appeared empty.
+
+Separately, `server/seed.js` runs after all migrations and only inserted `body`, leaving `content` as `NULL` on every fresh seeded database.
+
+### Fix
+1. Added `server/migrations/005_backfill_notes_content.sql` (without editing `001`–`004` or dropping `body`):
+   ```sql
+   UPDATE notes SET content = body WHERE content IS NULL;
+   ```
+   This copies `body` into `content` only for rows where `content` is `NULL`, preserving every note's `lead_id` and leaving newer rows with non-null `content` untouched.
+2. Updated `server/seed.js:36` and `53-56` to insert the note text into both `body` and `content`, so fresh seeded installs have populated notes immediately.
+
+### Regression test
+Added `test/notes-migration.test.js` using temporary directories and temporary/in-memory databases (never `data/lead-desk.db`):
+1. Copies only `001_init.sql` and `002_notes.sql` into a temp dir, runs `migrate`, inserts a user, lead, and legacy note with `body`, then runs the real `migrate(db)`. Asserts `GET /api/leads/:id` returns the note text and that `lead_id`, `body`, and `content` all match.
+2. Migrates through `004_indexes.sql`, inserts one note with `content = NULL` and one note with `content = 'Updated content'` (different from `body = 'Original body'`), runs the real `migrate(db)`, asserts only the `NULL` row is backfilled and the custom row is untouched, then runs `migrate(db)` a second time and asserts `[]` with both rows unchanged.
+3. Runs `server/seed.js` against a fresh temp database via `DB_PATH` and asserts every seeded note has non-null `content` equal to `body`.
+
+### Observed test results
+- **Before the fix** (`node --test test/notes-migration.test.js`): 0 passed, 3 failed (all on bug assertions):
+  - Legacy migration test failed: `GET /api/leads/:id` returned `text: null` instead of `'Legacy follow-up note'`.
+  - Preservation/idempotency test failed: `expected a new migration to run`.
+  - Fresh seed test failed: `0 !== 399` non-null `content` rows.
+- **After the fix:**
+  - `node --test test/notes-migration.test.js`: 3 passed, 0 failed (`duration_ms 4935.1096`).
+  - `npm test`: 20 passed, 0 failed (`duration_ms 19486.4975`).
+
+### Edge cases and limitations
+- `server/migrations/003_notes_content.sql` was not edited because it has already run in production; production needs `005_backfill_notes_content.sql` applied before deploying (or alongside the release, since the app code already expects `content`).
+- `body` is kept for safety and backward compatibility, as noted in `003_notes_content.sql`.
+- If a note was legitimately saved as an empty string `''` (not `NULL`), `WHERE content IS NULL` leaves it untouched (though `POST /api/leads/:id/notes` rejects blank text anyway).
+- Because `data/lead-desk.db` was not modified during these tests, existing local seeded databases will show note text once `npm run migrate` is run against them (planned for the final check on a copy).
