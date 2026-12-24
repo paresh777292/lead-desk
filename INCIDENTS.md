@@ -342,3 +342,80 @@ Added `test/notes-migration.test.js` using temporary directories and temporary/i
 - `body` is kept for safety and backward compatibility, as noted in `003_notes_content.sql`.
 - If a note was legitimately saved as an empty string `''` (not `NULL`), `WHERE content IS NULL` leaves it untouched (though `POST /api/leads/:id/notes` rejects blank text anyway).
 - Because `data/lead-desk.db` was not modified during these tests, existing local seeded databases will show note text once `npm run migrate` is run against them (planned for the final check on a copy).
+
+## Bug 6: Duplicate thank-you message and duplicate lead
+
+### Reported symptom
+Some users (especially on slow mobile connections) receive the thank-you email twice, and their lead appears twice in Lead Desk.
+
+### How I investigated
+I inspected `web/src/EnquiryForm.jsx`, `web/src/api.js`, `POST /api/leads` in `server/app.js`, `server/lib/mailer.js`, and the `leads` schema in `server/migrations/001_init.sql`. I also checked `data/lead-desk.db` read-only for existing duplicate `submission_id` values (none in local seed data).
+
+I wrote regression tests in `test/duplicates.test.js` covering concurrent duplicate posts, sequential retries, distinct/missing/blank `submission_id`s, mailer failure, and migration deduplication, and ran them before changing production code.
+
+### Evidence (before the fix)
+- `web/src/EnquiryForm.jsx:6-44`:
+  Already generates a `submissionId` per enquiry (`useState(() => crypto.randomUUID())`) and keeps it until the request succeeds, but `<button type="submit">Send</button>` (line `39`) never disables while sending, so repeated taps fire duplicate requests.
+- `server/app.js:32-50`:
+  Called `await mailer.send(...)` (lines `39-43`) **before** inserting the lead (lines `45-47`), never checked `submission_id`, and inserted unconditionally.
+- `server/lib/mailer.js:3-6`:
+  Waits `25 ms` before writing to `outbox`, widening the window for double taps and concurrent retries.
+- `server/migrations/001_init.sql:18`:
+  `submission_id TEXT` had no `UNIQUE` constraint or unique index.
+- `data/lead-desk.db` (read-only): `dup_submission_ids: []`.
+
+### Root cause
+Both frontend and backend contributed:
+1. The frontend kept the Send button enabled while a submission was already in flight, making duplicate submissions easy on slow connections.
+2. The backend had no database-enforced uniqueness or idempotency check on `submission_id`, and sent the thank-you email *before* inserting the lead. Because Lambda runs multiple copies concurrently, an in-memory set or check-then-insert query cannot safely prevent races.
+
+### Fix
+1. Added `server/migrations/006_unique_submission_id.sql` (without editing `001`–`005`):
+   - First clears `submission_id = NULL` on all but the earliest row (`MIN(id)`) for each duplicated non-null `submission_id` so every existing lead row is preserved and the index creation cannot fail on production data that already has duplicates.
+   - Then creates a partial unique index:
+     ```sql
+     CREATE UNIQUE INDEX IF NOT EXISTS idx_leads_submission_id
+       ON leads (submission_id)
+       WHERE submission_id IS NOT NULL;
+     ```
+2. Updated `POST /api/leads` in `server/app.js`:
+   - Normalizes non-string or blank/whitespace `submission_id` values to `null` so omitted or empty IDs never collide with one another.
+   - Inserts first atomically using `INSERT INTO leads (...) VALUES (...) ON CONFLICT DO NOTHING`.
+   - If `result.changes === 0`, queries `SELECT id FROM leads WHERE submission_id = ?` and returns `200 { id: existing.id }` without sending another email.
+   - If inserted (`result.changes === 1`), sends the thank-you email to `email.trim()` inside a `try/catch`, logs any mailer failure via `console.error`, and still returns `201 { id }`.
+   - *Trade-off:* If the email provider fails after the lead is saved, the thank-you email is not retried automatically. Returning `201` avoids misleading users into thinking their lead was lost (and because the lead row already exists with that `submission_id`, a retry would return `200` without resending the email anyway).
+3. Updated `web/src/EnquiryForm.jsx` as a second layer:
+   - Added a `sending` boolean state, returned early if already sending, disabled `<button type="submit" disabled={sending}>` (label changes to `Sending...`), and reset `sending` to `false` in `finally` so the button re-enables on both error and success (keeping the same `submissionId` on failure for safe retries, and generating a new UUID only after success).
+
+### Regression test
+Added `test/duplicates.test.js` using in-memory databases and temporary migration directories:
+1. Two concurrent `POST /api/leads` requests with the same `submission_id` return `[200, 201]` with the same `id`, creating `1` lead and `1` `outbox` row.
+2. A later retry with the same `submission_id` (even with an edited `message`) returns `200` with the original `id`, keeps the first message, and sends no second email.
+3. Distinct `submission_id`s, omitted `submission_id`s, and blank/whitespace `submission_id`s all create separate leads (`6` leads, `6` `outbox` rows, `6` distinct IDs).
+4. If `mailer.send` throws after insert, the error is logged, the lead stays saved (`1` lead, `0` `outbox` rows), and the API still returns `201 { id }`.
+5. Running `006_unique_submission_id.sql` on a DB pre-populated with three rows sharing `'dup-id'`, one unique ID, and one `NULL` keeps all `5` lead rows, retains `'dup-id'` only on the earliest row (`MIN(id)`), nulls the other two, blocks inserting a new duplicate `'dup-id'`, allows multiple `NULL`s, and is idempotent on re-run.
+
+### Observed test results
+- **Before the fix** (`node --test test/duplicates.test.js`): 1 passed, 4 failed:
+  - Concurrent test failed: statuses `[201, 201]` instead of `[200, 201]`.
+  - Retry test failed: `201 !== 200`.
+  - Mailer failure test failed: `500 !== 201` (Express returned an error page after throwing; re-run with `.catch(() => null)` confirmed the assertion failure directly).
+  - Migration test failed: `expected a new migration to run`.
+  - Distinct/missing/blank IDs test passed.
+- **After the fix:**
+  - `node --test test/duplicates.test.js`: 5 passed, 0 failed (`duration_ms 2314.2046`; mailer failure test logged `Failed to send thank-you email for lead 1: Error: SMTP down` as expected).
+  - `npm test`: 25 passed, 0 failed (`duration_ms 12780.502`).
+  - `npm run build`: succeeded (`✓ built in 5.21s`).
+
+### Edge cases and limitations
+- Pre-existing duplicate lead rows remain in the `leads` table; migration `006` clears only their duplicate `submission_id` values so no lead data is deleted.
+- Clients that send no `submission_id` (or send an empty/whitespace string) are not deduplicated.
+- If a user edits the form after a lost response (where the first request actually succeeded) and retries with the same `submission_id`, the first saved version is kept.
+- If the mailer fails after inserting a lead, the error is logged but the email is not retried automatically (reliable retries would require a durable job queue/outbox worker).
+- Migration `006_unique_submission_id.sql` picks the duplicate row to keep by `MIN(id)` (insertion order).
+- **Production deployment order:** `server/migrations/006_unique_submission_id.sql` must be applied before deploying the new `POST /api/leads` code; without the unique index, `ON CONFLICT DO NOTHING` will not catch duplicate `submission_id`s.
+- **Manual check for the frontend Send button (no frontend test runner in this repo):**
+  1. Open the app, go to "Enquiry form", fill in valid fields, and open DevTools Network tab with throttling set to "Slow 3G".
+  2. Click "Send" and confirm the button immediately disables and reads `Sending...`, preventing a second click while the request is pending.
+  3. Block `/api/leads` (or stop the API) and click "Send" to confirm the error message appears and the button re-enables (`Send`) so you can retry with the same `submission_id`.
+  4. Restore the network, click "Send", and confirm the button resets to `Send`, the form clears, and only one lead and one `outbox` row were created.
