@@ -214,3 +214,75 @@ Added `test/leads-list.test.js` reusing `startTestServer` and `addUser` from `te
 - Because the app still has no pagination, returning very large tables (tens of thousands of rows) would eventually need pagination, though one query is plenty for a few hundred rows.
 - `server/migrations/004_indexes.sql` must be applied in production before deploying the updated code (the `GET /api/leads` query works without it, but without `idx_notes_lead_id` and `idx_leads_created_at` SQLite falls back to scans and a temp B-tree).
 - Manager scoping is still incorrect (`1 = 1` in `server/lib/access.js`); that is tracked separately as Bug 4.
+
+## Bug 4: A sales manager sees Accounts leads
+
+### Reported symptom
+A sales manager can see leads that belong to the Accounts team.
+
+### How I investigated
+I inspected `leadScope` in `server/lib/access.js` and read every route handler in `server/app.js` that reads or writes leads or notes (`GET /api/leads`, `GET /api/leads/:id`, `POST /api/leads/:id/notes`, `POST /api/leads`, `GET /api/stats`, `GET /api/users`, and `POST /api/internal/digest`). I also checked `currentUser` and `requireUser` in `server/app.js`.
+
+I wrote regression tests in `test/access.test.js` covering list, detail, and add-note routes for every role and team, and ran them before changing production code.
+
+### Evidence (before the fix)
+- `server/lib/access.js:1-11`:
+  ```js
+  // Who can see which leads.
+  //   admin   - every lead
+  //   manager - every lead in their team
+  //   member  - leads in their team that are assigned to them or unassigned
+  export function leadScope(user) {
+    if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };
+    return {
+      where: 'leads.team = ? AND (leads.owner_id = ? OR leads.owner_id IS NULL)',
+      params: [user.team, user.id],
+    };
+  }
+  ```
+- `server/app.js:78-79`:
+  `GET /api/leads/:id` ran `SELECT * FROM leads WHERE id = ?` with no `leadScope`.
+- `server/app.js:93-96`:
+  `POST /api/leads/:id/notes` ran `SELECT id FROM leads WHERE id = ?` with no `leadScope`.
+
+### Root cause
+There were two authorization holes:
+1. `leadScope` treated `manager` identically to `admin`, returning `1 = 1` instead of restricting managers to `leads.team = ?` as its own comment specifies.
+2. `GET /api/leads/:id` and `POST /api/leads/:id/notes` checked only that the caller was signed in (`requireUser`) and looked up the lead solely by `id`, never applying `leadScope`. Any signed-in user (manager or member) could read or add notes to any lead by ID, even across teams or assigned to someone else.
+
+### Fix
+1. In `server/lib/access.js`, separated `manager` from `admin`:
+   ```js
+   if (user.role === 'admin') return { where: '1 = 1', params: [] };
+   if (user.role === 'manager') return { where: 'leads.team = ?', params: [user.team] };
+   ```
+2. In `server/app.js`, applied `leadScope(req.user)` wrapped in parentheses to both `GET /api/leads/:id` and `POST /api/leads/:id/notes`, returning `404` when no scoped lead matches:
+   - `GET /api/leads/:id`: `SELECT * FROM leads WHERE leads.id = ? AND (${scope.where})`
+   - `POST /api/leads/:id/notes`: `SELECT id FROM leads WHERE leads.id = ? AND (${scope.where})`
+   Wrapping `${scope.where}` in parentheses protects SQL operator precedence if `leadScope` ever gains a top-level `OR`. Enforcement stays strictly on the backend (no frontend filtering was added).
+
+### Regression test
+Added `test/access.test.js` reusing `startTestServer` and `addUser` from `test/helpers.js` with an in-memory database containing an admin (sales), a sales manager, an accounts manager, two sales members, and an accounts member, plus five leads (sales owned by each member, sales unassigned, accounts owned, accounts unassigned):
+1. `GET /api/leads`: verifies exact visible lead IDs for all 5 role/team combinations.
+2. `GET /api/leads/:id`: verifies `200` for allowed leads and `404` for hidden leads across all roles.
+3. `POST /api/leads/:id/notes`: verifies `201` (and note count increments) for allowed leads, and `404` (with note count unchanged) for hidden leads across all roles.
+4. Edge cases: missing/unknown `x-user-id` returns `401` on all three routes; nonexistent lead ID (`99999`) and non-numeric ID (`not-a-number`) return `404`.
+
+### Observed test results
+- **Before the fix** (`node --test test/access.test.js`): 1 passed, 3 failed (all on authorization assertions):
+  - `GET /api/leads` failed for `manager (sales)`: actual `[1, 2, 3, 4, 5]`, expected `[1, 2, 3]`.
+  - `GET /api/leads/:id` failed for `manager (sales)` on Accounts lead `4`: `200 !== 404`.
+  - `POST /api/leads/:id/notes` failed for `manager (sales)` on Accounts lead `4`: `201 !== 404`.
+  - Edge-case test passed.
+- **After the fix:**
+  - `node --test test/access.test.js`: 4 passed, 0 failed (`duration_ms 3250.383`).
+  - `npm test`: 17 passed, 0 failed (`duration_ms 13343.3394`).
+
+### Edge cases and limitations
+- Out-of-scope leads return `404`, matching nonexistent IDs so the API does not reveal whether a lead ID exists.
+- `POST /api/leads/:id/notes` validates non-empty note text (`400`) before checking scoped lead access (`404`); no note is written either way.
+- If a user record ever had an unexpected `role` value, `leadScope` falls through to the strictest branch (member scope: own team, assigned to them or unassigned).
+- **Pre-existing security risks (documented, not redesigned — ask before changing):**
+  1. `currentUser` (`server/app.js:12-16`) trusts the client-supplied `x-user-id` header directly with no real authentication, so any caller can impersonate any user (including an admin).
+  2. `GET /api/users` (`server/app.js:27-29`) and `GET /api/stats` (`server/app.js:52-58`) have no authentication and are publicly accessible.
+  3. `POST /api/internal/digest` (now `server/app.js:112-114`) has no authentication and returns lead names and emails across all teams, bypassing team scoping. `web/src/Dashboard.jsx:19` calls it directly from the browser.
